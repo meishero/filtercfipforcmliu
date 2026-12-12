@@ -1,0 +1,46 @@
+name: Daily CF IP Filter
+
+on:
+  schedule:
+    # GitHub Actions cron 使用 UTC。21:00 UTC = 北京时间(UTC+8) 次日 05:00
+    - cron: '0 21 * * *'
+  workflow_dispatch:      # 支持在 Actions 页面手动立即运行
+  push:
+    paths:                # 改了配置或脚本，立即重跑一次
+      - config.txt
+      - filter_ip.py
+
+permissions:
+  contents: write         # 允许 GITHUB_TOKEN 提交 ip_filter_result.txt
+
+concurrency:
+  group: filter-cf-ip
+  cancel-in-progress: false
+
+jobs:
+  filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Generate ip_filter_result.txt
+        run: python filter_ip.py
+
+      - name: Commit and push result
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ip_filter_result.txt
+          if git diff --staged --quiet; then
+            echo "结果文件无变化，跳过提交"
+          else
+            git commit -m "chore: update ip_filter_result.txt ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          fi
