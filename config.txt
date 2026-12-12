@@ -6,4 +6,4 @@ port = "443"
 # 例如: AE,HK,JP,SG,US；填 ALL 表示该端口的 ALL.txt（所有国家合集）
 # 另有 Unknown 表示 Unknown.txt；代码不区分大小写
 # 生成的份数 = 端口数 x 国家数，文件名 ip_filter_result_端口_国家.txt
-country = "JP,SG,HK"
+country = "JP,HK"
