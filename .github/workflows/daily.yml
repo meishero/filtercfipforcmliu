@@ -11,7 +11,7 @@ on:
       - filter_ip.py
 
 permissions:
-  contents: write         # 允许 GITHUB_TOKEN 提交 ip_filter_result.txt
+  contents: write         # 允许 GITHUB_TOKEN 提交/删除 ip_filter_result*.txt
 
 concurrency:
   group: filter-cf-ip
@@ -30,17 +30,19 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Generate ip_filter_result.txt
+      - name: Generate per-port/country result files
         run: python filter_ip.py
 
-      - name: Commit and push result
+      - name: Commit and push results (including deletions)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ip_filter_result.txt
+          git add -A -- 'ip_filter_result*.txt'
           if git diff --staged --quiet; then
             echo "结果文件无变化，跳过提交"
           else
-            git commit -m "chore: update ip_filter_result.txt ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            echo "本次变更:"
+            git diff --staged --stat
+            git commit -m "chore: update ip_filter_result_*.txt ($(date -u +'%Y-%m-%d %H:%M UTC'))"
             git push
           fi

@@ -1,8 +1,8 @@
 # filtercfipforcmliu
 
 每天自动从 [zip.cm.edu.kg](https://zip.cm.edu.kg) 拉取 Cloudflare 优选 IP 数据包（`ip.zip`），
-按 `config.txt` 指定的**端口**和**国家/地区**筛选，去重后生成
-[`ip_filter_result.txt`](ip_filter_result.txt) 并提交回本仓库。
+按 `config.txt` 指定的**端口**和**国家/地区**做组合，为每个组合单独生成一份结果文件并提交回本仓库。
+本次配置不再需要的旧结果文件会在提交时一并删除。
 
 ## 数据源结构
 
@@ -23,8 +23,8 @@
 编辑仓库根目录的 [`config.txt`](config.txt)：
 
 ```ini
-port = "443,8443"
-country = "AE,HK"
+port = "443"
+country = "JP,SG,HK"
 ```
 
 - `port`：逗号分隔的端口，对应 zip 里的端口目录名。
@@ -32,24 +32,35 @@ country = "AE,HK"
   填 `ALL` 表示取 `ALL.txt`，另有 `Unknown`；不区分大小写。
 - 支持 `#` 注释、引号、空格。改动配置后会自动触发一次 workflow，也可手动运行。
 
+**生成份数 = 端口数 × 国家数**，完全由配置决定。例如上面 1×3 = 3 份：
+
+```
+ip_filter_result_443_JP.txt
+ip_filter_result_443_SG.txt
+ip_filter_result_443_HK.txt
+```
+
+文件名的国家部分统一**大写**（与数据源 `JP.txt` 一致）。若某组合在 zip 中不存在或没有有效 IP，
+会跳过并告警，不留空文件。每次运行会扫描 `ip_filter_result*.txt`，把不在本次生成集合里的
+旧文件（包括早期版本的单文件 `ip_filter_result.txt`）删掉，由 workflow 一并提交删除。
+
 ## 输出格式
 
-每行一条 `ip:端口#国家`，例如：
+每个文件每行一条 `ip:端口#国家`，例如 `ip_filter_result_443_HK.txt`：
 
 ```
 103.143.81.178:443#HK
-146.70.37.253:443#AE
-103.244.90.20:8443#HK
+149.104.24.132:443#HK
 ```
 
-- 按整行字符串去重（同一 IP 出现在不同端口/国家会保留多条）。
-- 按 IP 数值 → 端口 → 国家 排序，保证结果稳定、便于 diff。
+- 文件内按整行字符串去重；不同组合天然分属不同文件，互不混淆。
+- 按 IP 数值排序，保证结果稳定、便于 diff。
 - 若将来数据源出现 IPv6，会写成 `[IPv6]:端口#国家` 以免与端口分隔符混淆。
 
 Raw 地址（可直接用于订阅/脚本）：
 
 ```
-https://raw.githubusercontent.com/<OWNER>/filtercfipforcmliu/main/ip_filter_result.txt
+https://raw.githubusercontent.com/meishero/filtercfipforcmliu/main/ip_filter_result_443_JP.txt
 ```
 
 ## 定时
@@ -63,6 +74,9 @@ https://raw.githubusercontent.com/<OWNER>/filtercfipforcmliu/main/ip_filter_resu
 - 在 Actions 页面点 **Run workflow** 手动执行；
 - push 修改 `config.txt` 或 `filter_ip.py` 时自动重跑。
 
+提交步骤使用 `git add -A -- 'ip_filter_result*.txt'`，因此**新增、修改、删除**都会被提交；
+结果无变化时跳过提交。
+
 ## 本地运行
 
 仅依赖 Python 3 标准库：
@@ -71,6 +85,8 @@ https://raw.githubusercontent.com/<OWNER>/filtercfipforcmliu/main/ip_filter_resu
 python filter_ip.py
 # 或用本地 zip 调试
 python filter_ip.py --local-zip ip.zip
+# 输出到别处（清理动作也只作用于该目录）
+python filter_ip.py --output-dir ./out
 ```
 
 ## 权限说明

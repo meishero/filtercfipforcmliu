@@ -1,8 +1,9 @@
 # 需要筛选的端口，逗号分隔（对应 ip.zip 里的端口目录）
 # 可选: 443, 2053, 2083, 2087, 2096, 8443
-port = "443,8443"
+port = "443"
 
 # 需要筛选的国家/地区代码，逗号分隔（对应端口目录下的 XX.txt）
 # 例如: AE,HK,JP,SG,US；填 ALL 表示该端口的 ALL.txt（所有国家合集）
 # 另有 Unknown 表示 Unknown.txt；代码不区分大小写
-country = "AE,HK"
+# 生成的份数 = 端口数 x 国家数，文件名 ip_filter_result_端口_国家.txt
+country = "JP,SG,HK"
