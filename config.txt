@@ -6,4 +6,4 @@ port = "443"
 # 例如: AE,HK,JP,SG,US；代码不区分大小写
 # 生成的份数 = 端口数 x 国家数，文件名 ip_filter_result_端口_国家.txt
 # 随后会对每个结果文件逐条探测 colo，另生成 ip_filter_result_端口_国家_COLO.txt
-country = "JP,SG,HK,US"
+country = "JP,SG,HK,US,DE,FR"
