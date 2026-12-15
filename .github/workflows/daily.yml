@@ -20,7 +20,8 @@ concurrency:
 jobs:
   filter:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 逐条探测 colo 比原下载流程耗时更长，放宽总超时以避免大批量 IP 时被中断
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,8 +31,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Generate per-port/country result files
-        run: python filter_ip.py
+      - name: Generate base files and probe colo
+        run: python filter_ip.py --workers 48 --probe-timeout 8 --probe-retries 1
 
       - name: Commit and push results (including deletions)
         run: |

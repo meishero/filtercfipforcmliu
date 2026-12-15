@@ -3,54 +3,75 @@
 """
 filtercfipforcmliu
 
-从 zip.cm.edu.kg 下载 ip.zip，按 config.txt 里配置的 port / country
-做笛卡尔积，为每个 (端口, 国家) 组合单独生成一份结果文件：
+数据源改为直接读取 https://zip.cm.edu.kg/all.txt（每行 "ip:端口#国家"，
+不再下载或解压 ip.zip）。整个流程分两步：
 
-    ip_filter_result_{port}_{COUNTRY}.txt
+  1) 按 config.txt 里配置的 port / country 过滤 all.txt，为每个 (端口, 国家)
+     组合生成一份结果文件：
 
-文件数量 = 端口数 x 国家数，完全由 config.txt 决定；
-每行内容为 "ip:端口#国家"，文件内去重、按 IP 数值排序。
-本次配置不再需要的旧结果文件（含早期的 ip_filter_result.txt）会被自动删除。
+         ip_filter_result_{port}_{COUNTRY}.txt
 
-zip 内部结构（实测）：
-    443/AE.txt, 443/HK.txt, 443/ALL.txt, ...
-    2053/..., 2083/..., 2087/..., 2096/..., 8443/...
-每个 txt 每行一个 IP，ALL.txt 为该端口下所有国家的合集。
+     文件数量 = 端口数 x 国家数，完全由 config.txt 决定；每行内容仍为
+     "ip:端口#国家"，文件内去重、按 IP 数值排序。
+
+  2) 逐行读取上一步生成的每个结果文件，用其中的 IP + 端口去探测 Cloudflare
+     边缘节点代码（colo）。按 colo 分组生成新文件：
+
+         ip_filter_result_{port}_{COUNTRY}_{COLO}.txt
+
+     每行内容为 "ip:端口#原备注_colo"，例如源行 103.143.81.178:443#HK
+     探测到 HKG，则写入 103.143.81.178:443#HK_HKG。
+
+     探测只读取原始结果文件，不会改写它们；网络失败 / 空结果的行会被跳过。
+
+colo 探测方法：与 IP:端口 建立 TLS 连接（SNI/Host 用 speed.cloudflare.com），
+请求 /cdn-cgi/trace，解析响应里的 "colo=XXX" 字段。该方法对 443/2053/2083/
+2087/2096/8443 等 Cloudflare 监听端口均有效。
 
 仅使用 Python 标准库，无需 pip 安装任何依赖。
 
 用法：
-    python filter_ip.py                       # 下载线上 zip 并生成结果
-    python filter_ip.py --local-zip ip.zip    # 用本地 zip 调试（不走网络）
+    python filter_ip.py                          # 联网读取 all.txt + 探测 colo
+    python filter_ip.py --local-file all.txt     # 用本地 all.txt 调试
+    python filter_ip.py --no-probe               # 只生成基础结果，不做 colo 探测
+    python filter_ip.py --workers 64             # 调整探测并发数
 """
 
 import argparse
 import ipaddress
-import io
 import os
+import re
+import socket
+import ssl
 import sys
 import time
 import urllib.request
-import zipfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = ROOT / "config.txt"
 
-# 结果文件命名规范：ip_filter_result_{port}_{COUNTRY}.txt（国家大写）
+# 结果文件命名规范
 RESULT_PREFIX = "ip_filter_result_"
-# 清理时匹配的模式，同时覆盖早期单文件版本 ip_filter_result.txt
+# 清理时匹配的模式，同时覆盖早期单文件版本 ip_filter_result.txt 和各 colo 文件
 RESULT_GLOB = "ip_filter_result*.txt"
-FILE_NAME_TEMPLATE = RESULT_PREFIX + "{port}_{country}.txt"
+BASE_NAME_TEMPLATE = RESULT_PREFIX + "{port}_{country}.txt"
 
-# 优先直连静态文件，失败再退回会 302 的入口地址
-DOWNLOAD_URLS = (
-    "https://zip.cm.edu.kg/ip.zip",
-    "https://zip.cm.edu.kg",
-)
-USER_AGENT = "filtercfipforcmliu/1.0 (+GitHub Actions)"
+DATA_URL = "https://zip.cm.edu.kg/all.txt"
+USER_AGENT = "filtercfipforcmliu/2.0 (+GitHub Actions)"
 MAX_RETRY = 3
 TIMEOUT = 60
+
+# colo 探测参数
+PROBE_SNI = "speed.cloudflare.com"
+PROBE_PATH = "/cdn-cgi/trace"
+COLO_RE = re.compile(rb"(?m)^colo=([A-Z]{3})\s*$")
+# colo 文件：ip_filter_result_{port}_{country}_{COLO}.txt（末段为 3 位大写机场码）
+COLO_FILE_RE = re.compile(
+    r"^" + re.escape(RESULT_PREFIX) + r"\d+_[A-Za-z0-9]+_[A-Z]{3}\.txt$"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -71,7 +92,6 @@ def parse_config(path: Path):
 
         key, value = line.split("=", 1)
         key = key.strip().lower()
-        # 去掉引号（支持 "443,8443" / '443,8443'）以及行尾注释
         value = value.strip()
         if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
             value = value[1:-1]
@@ -90,79 +110,351 @@ def parse_config(path: Path):
         if not p.isdigit() or not (1 <= int(p) <= 65535):
             raise SystemExit(f"[ERROR] 非法端口: {p!r}")
 
-    # 国家代码统一大写；ALL / Unknown 也按普通文件名处理（zip 里就有 ALL.txt / Unknown.txt）
     countries = [c.upper() for c in countries]
-    # 保持配置顺序但去掉重复项
     ports = list(dict.fromkeys(ports))
     countries = list(dict.fromkeys(countries))
     return ports, countries
 
 
 # --------------------------------------------------------------------------- #
-# 下载 / 读取 zip
+# 下载 / 解析 all.txt
 # --------------------------------------------------------------------------- #
-def download_zip() -> bytes:
+def download_all_txt() -> str:
+    """带重试地从 DATA_URL 下载 all.txt 文本。"""
     last_err = None
-    for url in DOWNLOAD_URLS:
-        for attempt in range(1, MAX_RETRY + 1):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                    data = resp.read()
-                if not data.startswith(b"PK"):
-                    raise ValueError(f"响应不是 zip 文件（前 4 字节: {data[:4]!r}）")
-                # 提前验证 zip 完整性
-                with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                    if zf.testzip() is not None:
-                        raise ValueError("zip CRC 校验失败")
-                print(f"[OK] 下载成功: {url} ({len(data)} 字节)")
-                return data
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                print(f"[WARN] {url} 第 {attempt}/{MAX_RETRY} 次失败: {exc}", file=sys.stderr)
-                if attempt < MAX_RETRY:
-                    time.sleep(3 * attempt)
-    raise SystemExit(f"[ERROR] 所有下载地址均失败: {last_err}")
+    for attempt in range(1, MAX_RETRY + 1):
+        try:
+            req = urllib.request.Request(DATA_URL, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                raw = resp.read()
+            text = raw.decode("utf-8-sig", errors="replace")
+            if not text.strip():
+                raise ValueError("all.txt 内容为空")
+            print(f"[OK] 下载成功: {DATA_URL} ({len(raw)} 字节)")
+            return text
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            print(f"[WARN] {DATA_URL} 第 {attempt}/{MAX_RETRY} 次失败: {exc}", file=sys.stderr)
+            if attempt < MAX_RETRY:
+                time.sleep(3 * attempt)
+    raise SystemExit(f"[ERROR] 下载 all.txt 失败: {last_err}")
 
 
-def build_index(zf: zipfile.ZipFile):
-    """建立 (端口, 国家代码) -> zip 内文件路径 的索引，兼容多一层顶层目录。"""
-    index = {}
-    for name in zf.namelist():
-        if name.endswith("/"):
+def split_host_port(left: str):
+    """从 'ip:port' 或 '[IPv6]:port' 中拆出 (host, port字符串)。失败返回 None。"""
+    left = left.strip()
+    if left.startswith("["):
+        close = left.find("]")
+        if close == -1 or close + 1 >= len(left) or left[close + 1] != ":":
+            return None
+        host = left[1:close]
+        port_s = left[close + 2:].strip()
+    else:
+        if left.count(":") < 1:
+            return None
+        # 普通 IPv4:port 只有 1 个冒号；裸 IPv6:port 用最后一个冒号分隔
+        host, port_s = left.rsplit(":", 1)
+        host, port_s = host.strip(), port_s.strip()
+    if not host or not port_s.isdigit():
+        return None
+    return host, port_s
+
+
+def parse_all_txt(text: str):
+    """
+    解析 all.txt，返回记录列表 [(addr, port:str, country:str)]，
+    以及 (非法行数)。country 统一大写以便与 config 比对。
+    """
+    records = []
+    bad = 0
+    seen = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
             continue
-        parts = name.replace("\\", "/").split("/")
-        if len(parts) < 2:
+        if "#" not in line:
+            bad += 1
+            print(f"[WARN] all.txt 跳过缺 '#备注' 的行: {line!r}", file=sys.stderr)
             continue
-        folder, filename = parts[-2], parts[-1]
-        if not filename.lower().endswith(".txt"):
+        left, remark = line.split("#", 1)
+        pair = split_host_port(left)
+        if pair is None:
+            bad += 1
+            print(f"[WARN] all.txt 跳过格式错误行: {line!r}", file=sys.stderr)
             continue
-        code = filename[:-4].upper()
-        index[(folder, code)] = name
-    return index
-
-
-def read_ips(zf: zipfile.ZipFile, name: str):
-    text = zf.read(name).decode("utf-8-sig", errors="replace")
-    for line in text.splitlines():
-        ip = line.strip()
-        if not ip or ip.startswith("#"):
+        host, port_s = pair
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            bad += 1
+            print(f"[WARN] all.txt 跳过非法端口: {line!r}", file=sys.stderr)
             continue
         try:
-            yield ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address(host)
         except ValueError:
-            print(f"[WARN] 跳过非法 IP: {name} -> {ip!r}", file=sys.stderr)
+            bad += 1
+            print(f"[WARN] all.txt 跳过非法 IP: {line!r}", file=sys.stderr)
+            continue
+        country = remark.strip().upper()
+        if not country:
+            bad += 1
+            continue
+        # 全文件去重（同一 IP:端口#国家 只保留一条）
+        key = (str(addr), port, country)
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append((addr, str(port), country))
+    return records, bad
+
+
+# --------------------------------------------------------------------------- #
+# 阶段 1：按端口/国家生成基础结果文件
+# --------------------------------------------------------------------------- #
+def host_text(addr) -> str:
+    """IPv6 用方括号包起来，避免与端口分隔符的冒号混淆。"""
+    return f"[{addr.compressed}]" if addr.version == 6 else str(addr)
+
+
+def generate_base_files(records, ports, countries, combos, out_dir):
+    """生成 ip_filter_result_{port}_{country}.txt，返回 (written, missing, empty)。"""
+    # 先按 (port, country) 建索引，避免对每个组合都全表扫描
+    buckets = defaultdict(list)
+    for addr, port, country in records:
+        buckets[(port, country)].append((addr, port, country))
+
+    written = {}   # 文件名 -> 行数
+    missing = []   # all.txt 中不存在该组合
+    empty = []     # 组合存在但无有效记录
+
+    for port, country in combos:
+        items = buckets.get((port, country), [])
+        if not items:
+            missing.append(f"{port}/{country}")
+            continue
+
+        # 按整行去重，同时记录 IP 排序键
+        lines = []
+        seen = set()
+        for addr, p, c in items:
+            line = f"{host_text(addr)}:{p}#{country}"
+            if line in seen:
+                continue
+            seen.add(line)
+            lines.append((line, (addr.version, int(addr))))
+
+        if not lines:
+            empty.append(f"{port}/{country}")
+            continue
+
+        lines.sort(key=lambda x: x[1])
+        filename = BASE_NAME_TEMPLATE.format(port=port, country=country)
+        (out_dir / filename).write_text(
+            "\n".join(l for l, _ in lines) + "\n", encoding="utf-8", newline="\n"
+        )
+        written[filename] = len(lines)
+        print(f"[FILE] {filename}: {len(lines)} 条")
+    return written, missing, empty
+
+
+# --------------------------------------------------------------------------- #
+# 阶段 2：探测 colo 并生成 colo 结果文件
+# --------------------------------------------------------------------------- #
+def parse_result_line(line: str):
+    """解析结果文件里的 'ip:端口#备注'，返回 (host, port, remark, addr) 或 None。"""
+    line = line.strip()
+    if not line or "#" not in line:
+        return None
+    left, remark = line.split("#", 1)
+    pair = split_host_port(left)
+    if pair is None:
+        return None
+    host, port_s = pair
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return host, int(port_s), remark.strip(), addr
+
+
+def probe_colo_once(host: str, port: int, timeout: float) -> str:
+    """
+    单次探测：连到 host:port，SNI/Host 用 PROBE_SNI，读 /cdn-cgi/trace，
+    返回 colo 三字码；失败返回空字符串。
+    """
+    ctx = ssl.create_default_context()
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        tls = ctx.wrap_socket(sock, server_hostname=PROBE_SNI)
+    except Exception:
+        sock.close()
+        raise
+    with tls:
+        request = (
+            f"GET {PROBE_PATH} HTTP/1.1\r\n"
+            f"Host: {PROBE_SNI}\r\n"
+            f"User-Agent: {USER_AGENT}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        )
+        tls.sendall(request.encode("ascii"))
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while len(buf) < 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            tls.settimeout(remaining)
+            try:
+                chunk = tls.recv(4096)
+            except (socket.timeout, ssl.SSLError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            # 拿到 colo 即可提前结束，无需等待连接关闭
+            match = COLO_RE.search(bytes(buf))
+            if match:
+                return match.group(1).decode("ascii")
+    return ""
+
+
+def probe_colo(host: str, port: int, timeout: float, retries: int) -> str:
+    """带重试的探测，任一成功即返回 colo；全部失败返回空字符串。"""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            colo = probe_colo_once(host, port, timeout)
+            if colo:
+                return colo
+            last_err = "响应中无 colo 字段"
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+        if attempt < retries:
+            time.sleep(0.3 * (attempt + 1))
+    return ""
+
+
+def probe_base_file(base_path: Path, out_dir: Path, workers: int,
+                    timeout: float, retries: int):
+    """
+    探测单个基础结果文件，按 colo 生成新文件。
+    返回 (written_colo, probed_count, failed_count)。
+    """
+    parsed = []
+    bad = 0
+    for raw in base_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        item = parse_result_line(raw)
+        if item is None:
+            bad += 1
+            continue
+        parsed.append(item)
+    if bad:
+        print(f"[WARN] {base_path.name} 跳过 {bad} 行格式错误", file=sys.stderr)
+
+    # 并发探测：只读取原始文件，不改写它
+    detected = []   # [(host, port, remark, addr, colo)]
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(probe_colo, host, port, timeout, retries): (host, port, remark, addr)
+            for host, port, remark, addr in parsed
+        }
+        for future in as_completed(futures):
+            host, port, remark, addr = futures[future]
+            try:
+                colo = future.result()
+            except Exception:  # noqa: BLE001 - 兜底，probe_colo 内部已捕获
+                colo = ""
+            if colo:
+                detected.append((host, port, remark, addr, colo))
+            else:
+                failed += 1
+
+    # 按 colo 分组，写新文件；每行 = 原 "ip:端口#备注" + "_colo"
+    groups = defaultdict(list)
+    for host, port, remark, addr, colo in detected:
+        line = f"{host_text(addr)}:{port}#{remark}_{colo}"
+        groups[colo].append((line, (addr.version, int(addr))))
+
+    written = {}
+    for colo, items in groups.items():
+        # 组内去重（防御性；基础文件本身已去重）
+        seen = set()
+        unique = []
+        for line, key in items:
+            if line in seen:
+                continue
+            seen.add(line)
+            unique.append((line, key))
+        unique.sort(key=lambda x: x[1])
+        # 基础文件名 ip_filter_result_443_HK -> ip_filter_result_443_HK_HKG.txt
+        filename = f"{base_path.stem}_{colo}.txt"
+        (out_dir / filename).write_text(
+            "\n".join(l for l, _ in unique) + "\n", encoding="utf-8", newline="\n"
+        )
+        written[filename] = len(unique)
+        print(f"[COLO] {filename}: {len(unique)} 条")
+    return written, len(parsed), failed
+
+
+# --------------------------------------------------------------------------- #
+# 清理与汇总
+# --------------------------------------------------------------------------- #
+def cleanup_old_files(out_dir: Path, keep: set):
+    """删除不在 keep 集合里的旧结果文件，返回被删除的文件名列表。"""
+    removed = []
+    for old in sorted(out_dir.glob(RESULT_GLOB)):
+        if old.is_file() and old.name not in keep:
+            old.unlink()
+            removed.append(old.name)
+    for name in removed:
+        print(f"[CLEAN] 删除无用文件: {name}")
+    return removed
+
+
+def write_summary(ports, countries, written_base, written_colo, removed,
+                  missing, empty, probe_stats):
+    summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    summary = Path(summary_env) if summary_env else None
+    if not (summary and summary.parent.is_dir()):
+        return
+    total_base = sum(written_base.values())
+    total_colo = sum(written_colo.values())
+    summary.write_text(
+        "## 筛选结果\n\n"
+        f"- 端口: `{','.join(ports)}`\n"
+        f"- 国家: `{','.join(countries)}`\n"
+        f"- 基础文件: **{len(written_base)}** 份，合计 **{total_base}** 条\n"
+        f"- colo 文件: **{len(written_colo)}** 份，合计 **{total_colo}** 条\n"
+        f"- 清理无用文件: {len(removed)} 份\n"
+        + (f"- 跳过的组合: `{', '.join(missing)}`\n" if missing else "")
+        + (f"- 无有效 IP 的组合: `{', '.join(empty)}`\n" if empty else "")
+        + (f"- colo 探测失败/无结果: {probe_stats['failed']} 条\n"
+           if probe_stats else ""),
+        encoding="utf-8",
+    )
 
 
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
 def main():
-    ap = argparse.ArgumentParser(description="按端口与国家拆分生成 CF 优选 IP 结果文件")
-    ap.add_argument("--local-zip", type=Path, help="使用本地 zip 文件调试，不联网")
+    ap = argparse.ArgumentParser(description="按端口/国家拆分生成 CF 优选 IP，并按 colo 细分")
+    ap.add_argument("--local-file", type=Path, help="使用本地 all.txt 调试，不联网")
     ap.add_argument("--config", type=Path, default=CONFIG_FILE, help="配置文件路径")
     ap.add_argument("--output-dir", type=Path, default=ROOT, help="结果文件输出目录")
+    ap.add_argument("--no-probe", action="store_true", help="只生成基础结果文件，跳过 colo 探测")
+    ap.add_argument("--workers", type=int, default=32, help="colo 探测并发数（默认 32）")
+    ap.add_argument("--probe-timeout", type=float, default=6.0, help="单条探测超时秒数（默认 6）")
+    ap.add_argument("--probe-retries", type=int, default=1, help="单条探测失败重试次数（默认 1）")
     args = ap.parse_args()
+
+    if args.workers < 1:
+        raise SystemExit("[ERROR] --workers 必须 >= 1")
+    if args.probe_timeout <= 0:
+        raise SystemExit("[ERROR] --probe-timeout 必须 > 0")
+    if args.probe_retries < 0:
+        raise SystemExit("[ERROR] --probe-retries 必须 >= 0")
 
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -171,89 +463,67 @@ def main():
     combos = [(p, c) for p in ports for c in countries]
     print(f"[CFG] port    = {','.join(ports)}")
     print(f"[CFG] country = {','.join(countries)}")
-    print(f"[CFG] 组合数   = {len(combos)} -> 最多生成 {len(combos)} 份结果文件")
+    print(f"[CFG] 组合数   = {len(combos)} -> 最多生成 {len(combos)} 份基础结果文件")
 
-    if args.local_zip:
-        if not args.local_zip.is_file():
-            raise SystemExit(f"[ERROR] 找不到 zip: {args.local_zip}")
-        data = args.local_zip.read_bytes()
-        print(f"[OK] 使用本地文件: {args.local_zip} ({len(data)} 字节)")
+    if args.local_file:
+        if not args.local_file.is_file():
+            raise SystemExit(f"[ERROR] 找不到本地文件: {args.local_file}")
+        text = args.local_file.read_text(encoding="utf-8-sig", errors="replace")
+        print(f"[OK] 使用本地文件: {args.local_file} ({len(text)} 字符)")
     else:
-        data = download_zip()
+        text = download_all_txt()
 
-    written = {}         # 文件名 -> 去重后的行数
-    missing = []         # zip 中不存在的组合
-    empty = []           # 存在但无有效 IP 的组合
+    records, bad_lines = parse_all_txt(text)
+    port_dist = defaultdict(int)
+    for _, p, _ in records:
+        port_dist[p] += 1
+    print(f"[SRC] all.txt 有效记录 {len(records)} 条，非法 {bad_lines} 行；"
+          f"端口分布: {dict(sorted(port_dist.items(), key=lambda x: int(x[0])))}")
 
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        index = build_index(zf)
-        print(f"[ZIP] 共 {len(index)} 个 txt，端口: "
-              f"{','.join(sorted({p for p, _ in index}))}")
-
-        for port, country in combos:
-            name = index.get((port, country))
-            if name is None:
-                missing.append(f"{port}/{country}.txt")
-                continue
-
-            results = set()      # 本组合内去重，元素为 "ip:端口#国家"
-            sort_keys = {}       # 行 -> 排序键，保证按 IP 自然序输出
-            for addr in read_ips(zf, name):
-                # IPv6 用方括号包起来，避免与端口分隔符的冒号混淆
-                host = f"[{addr.compressed}]" if addr.version == 6 else str(addr)
-                line = f"{host}:{port}#{country}"
-                if line not in results:
-                    results.add(line)
-                    sort_keys[line] = (addr.version, int(addr))
-
-            if not results:
-                empty.append(f"{port}/{country}.txt")
-                continue
-
-            lines = sorted(results, key=lambda x: sort_keys[x])
-            filename = FILE_NAME_TEMPLATE.format(port=port, country=country)
-            (out_dir / filename).write_text(
-                "\n".join(lines) + "\n", encoding="utf-8", newline="\n"
-            )
-            written[filename] = len(lines)
-            print(f"[FILE] {filename}: {len(lines)} 条")
-
+    written_base, missing, empty = generate_base_files(records, ports, countries, combos, out_dir)
     if missing:
-        print("[WARN] zip 中不存在以下组合，已跳过: " + ", ".join(missing), file=sys.stderr)
+        print("[WARN] all.txt 中不存在以下组合，已跳过: " + ", ".join(missing), file=sys.stderr)
     if empty:
         print("[WARN] 以下组合无有效 IP，未生成文件: " + ", ".join(empty), file=sys.stderr)
-    if not written:
-        raise SystemExit("[ERROR] 没有任何结果文件生成，请检查 config.txt 中的 port / country")
+    if not written_base:
+        raise SystemExit("[ERROR] 没有任何基础结果文件生成，请检查 config.txt 中的 port / country")
 
-    # 删除本次配置不再需要的结果文件（含早期的单文件 ip_filter_result.txt）
-    removed = []
-    for old in sorted(out_dir.glob(RESULT_GLOB)):
-        if old.is_file() and old.name not in written:
-            old.unlink()
-            removed.append(old.name)
-    for name in removed:
-        print(f"[CLEAN] 删除无用文件: {name}")
+    written_colo = {}
+    probe_stats = None
+    if args.no_probe:
+        print("[INFO] --no-probe 已指定，跳过 colo 探测")
+    else:
+        probe_stats = {"failed": 0, "probed": 0}
+        # 只探测本次生成的基础文件，避免碰到上一次遗留的 colo 文件
+        for base_name in list(written_base):
+            base_path = out_dir / base_name
+            print(f"[PROBE] 开始探测 {base_name} ...")
+            w, probed, failed = probe_base_file(
+                base_path, out_dir, args.workers,
+                args.probe_timeout, args.probe_retries,
+            )
+            written_colo.update(w)
+            probe_stats["probed"] += probed
+            probe_stats["failed"] += failed
+            if not w:
+                print(f"[WARN] {base_name} 没有探测到任何 colo，未生成 colo 文件", file=sys.stderr)
 
-    print(f"[DONE] 生成 {len(written)} 份文件，共 {sum(written.values())} 条；"
-          f"清理 {len(removed)} 份无用文件")
+    # 清理：保留本次生成的基础文件 + colo 文件
+    # --no-probe 时跳过探测，保留已有的 colo 文件（不因调试而删除历史探测结果）
+    keep = set(written_base) | set(written_colo)
+    if args.no_probe:
+        keep |= {p.name for p in out_dir.glob(RESULT_GLOB)
+                 if p.is_file() and COLO_FILE_RE.match(p.name)}
+    removed = cleanup_old_files(out_dir, keep)
 
-    # 写入 GitHub Actions 的 Step Summary（本地运行时该变量不存在）
-    summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
-    summary = Path(summary_env) if summary_env else None
-    if summary and summary.parent.is_dir():
-        summary.write_text(
-            "## 筛选结果\n\n"
-            f"- 端口: `{','.join(ports)}`\n"
-            f"- 国家: `{','.join(countries)}`\n"
-            f"- 生成文件: **{len(written)}** 份，合计 **{sum(written.values())}** 条\n"
-            f"- 清理无用文件: {len(removed)} 份\n"
-            + (f"- 跳过的组合: `{', '.join(missing)}`\n" if missing else "")
-            + (f"- 无有效 IP 的组合: `{', '.join(empty)}`\n" if empty else "")
-            + "\n| 文件 | 条数 |\n| --- | ---: |\n"
-            + "".join(f"| `{k}` | {v} |\n" for k, v in written.items())
-            + ("\n已删除: " + ", ".join(f"`{n}`" for n in removed) + "\n" if removed else ""),
-            encoding="utf-8",
-        )
+    print(f"[DONE] 基础文件 {len(written_base)} 份/{sum(written_base.values())} 条；"
+          f"colo 文件 {len(written_colo)} 份/{sum(written_colo.values())} 条；"
+          f"清理 {len(removed)} 份")
+    if probe_stats:
+        print(f"[DONE] colo 探测 {probe_stats['probed']} 条，失败/无结果 {probe_stats['failed']} 条")
+
+    write_summary(ports, countries, written_base, written_colo,
+                  removed, missing, empty, probe_stats)
 
 
 if __name__ == "__main__":
