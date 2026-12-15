@@ -334,51 +334,74 @@ def probe_colo(host: str, port: int, timeout: float, retries: int) -> str:
     return ""
 
 
-def probe_base_file(base_path: Path, out_dir: Path, workers: int,
-                    timeout: float, retries: int):
+def probe_and_generate(base_names, out_dir, workers, timeout, retries):
     """
-    探测单个基础结果文件，按 colo 生成新文件。
-    返回 (written_colo, probed_count, failed_count)。
-    """
-    parsed = []
-    bad = 0
-    for raw in base_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        item = parse_result_line(raw)
-        if item is None:
-            bad += 1
-            continue
-        parsed.append(item)
-    if bad:
-        print(f"[WARN] {base_path.name} 跳过 {bad} 行格式错误", file=sys.stderr)
+    跨所有基础文件统一探测 colo，并按 colo 生成新文件。
 
-    # 并发探测：只读取原始文件，不改写它
-    detected = []   # [(host, port, remark, addr, colo)]
-    failed = 0
+    关键设计：colo 由目标 IP 的任播路由决定，与端口无关。实测同一 IP 的
+    443/2053/2083/2087/2096/8443 端口返回的 colo 完全一致。因此：
+      - 按规范化后的 IP 全局去重，每个唯一 IP 只发起一次探测；
+      - 重复出现的 IP 直接复用已探测的结果，不再重复发起网络请求；
+      - 探测失败的 IP 同样写入缓存（空串），避免反复重试造成拥塞；
+      - 探测端口取该 IP 首次出现时携带的端口（端口不参与 colo 判断）。
+
+    基础文件只读取、不改写；新文件按 "基础文件名_COLO.txt" 命名。
+    返回 (written_colo, stats)。
+    """
+    # ---- 1. 汇总所有基础文件的条目 ----
+    # 每条: (base_stem, host, port, remark, addr)
+    entries = []
+    bad_lines = 0
+    for name in base_names:
+        base_path = out_dir / name
+        for raw in base_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            item = parse_result_line(raw)
+            if item is None:
+                bad_lines += 1
+                continue
+            host, port, remark, addr = item
+            entries.append((base_path.stem, host, port, remark, addr))
+    if bad_lines:
+        print(f"[WARN] 基础文件共跳过 {bad_lines} 行格式错误", file=sys.stderr)
+
+    # ---- 2. 按规范化 IP 去重，建立探测任务 ----
+    # 去重键用 str(addr)：IPv4/IPv6 均被规范化，等价写法合并为同一 IP
+    ip_to_port = {}
+    for _stem, _host, port, _remark, addr in entries:
+        ip_to_port.setdefault(str(addr), port)
+
+    print(f"[PROBE] 共 {len(entries)} 行，按 IP 去重后 {len(ip_to_port)} 个唯一 IP，"
+          f"跳过 {len(entries) - len(ip_to_port)} 次重复探测")
+
+    # ---- 3. 每个唯一 IP 只探测一次，结果写入全局缓存 ----
+    colo_cache = {}  # 规范化 IP -> colo；空串表示失败/无 colo（也已探测过）
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
-            pool.submit(probe_colo, host, port, timeout, retries): (host, port, remark, addr)
-            for host, port, remark, addr in parsed
+            pool.submit(probe_colo, ip, port, timeout, retries): ip
+            for ip, port in ip_to_port.items()
         }
         for future in as_completed(futures):
-            host, port, remark, addr = futures[future]
+            ip = futures[future]
             try:
-                colo = future.result()
+                colo_cache[ip] = future.result()
             except Exception:  # noqa: BLE001 - 兜底，probe_colo 内部已捕获
-                colo = ""
-            if colo:
-                detected.append((host, port, remark, addr, colo))
-            else:
-                failed += 1
+                colo_cache[ip] = ""
 
-    # 按 colo 分组，写新文件；每行 = 原 "ip:端口#备注" + "_colo"
-    groups = defaultdict(list)
-    for host, port, remark, addr, colo in detected:
+    # ---- 4. 用缓存回写各基础文件对应的 colo 文件 ----
+    groups = defaultdict(list)  # 新文件名 -> [(line, sort_key)]
+    no_colo = 0
+    for stem, _host, port, remark, addr in entries:
+        colo = colo_cache.get(str(addr), "")
+        if not colo:
+            no_colo += 1
+            continue
+        filename = f"{stem}_{colo}.txt"
         line = f"{host_text(addr)}:{port}#{remark}_{colo}"
-        groups[colo].append((line, (addr.version, int(addr))))
+        groups[filename].append((line, (addr.version, int(addr))))
 
     written = {}
-    for colo, items in groups.items():
-        # 组内去重（防御性；基础文件本身已去重）
+    for filename, items in groups.items():
+        # 组内去重（防御性：不同备注可能指向同一行）
         seen = set()
         unique = []
         for line, key in items:
@@ -387,14 +410,21 @@ def probe_base_file(base_path: Path, out_dir: Path, workers: int,
             seen.add(line)
             unique.append((line, key))
         unique.sort(key=lambda x: x[1])
-        # 基础文件名 ip_filter_result_443_HK -> ip_filter_result_443_HK_HKG.txt
-        filename = f"{base_path.stem}_{colo}.txt"
         (out_dir / filename).write_text(
             "\n".join(l for l, _ in unique) + "\n", encoding="utf-8", newline="\n"
         )
         written[filename] = len(unique)
         print(f"[COLO] {filename}: {len(unique)} 条")
-    return written, len(parsed), failed
+
+    stats = {
+        "lines": len(entries),
+        "unique_ips": len(ip_to_port),
+        "dedup_skipped": len(entries) - len(ip_to_port),
+        "failed": sum(1 for v in colo_cache.values() if not v),
+        "no_colo": no_colo,
+        "bad_lines": bad_lines,
+    }
+    return written, stats
 
 
 # --------------------------------------------------------------------------- #
@@ -429,7 +459,9 @@ def write_summary(ports, countries, written_base, written_colo, removed,
         f"- 清理无用文件: {len(removed)} 份\n"
         + (f"- 跳过的组合: `{', '.join(missing)}`\n" if missing else "")
         + (f"- 无有效 IP 的组合: `{', '.join(empty)}`\n" if empty else "")
-        + (f"- colo 探测失败/无结果: {probe_stats['failed']} 条\n"
+        + (f"- colo 探测: {probe_stats['lines']} 行 -> {probe_stats['unique_ips']} 个唯一 IP，"
+           f"去重省去 {probe_stats['dedup_skipped']} 次探测；"
+           f"失败/无结果 {probe_stats['failed']} 个 IP\n"
            if probe_stats else ""),
         encoding="utf-8",
     )
@@ -493,20 +525,14 @@ def main():
     if args.no_probe:
         print("[INFO] --no-probe 已指定，跳过 colo 探测")
     else:
-        probe_stats = {"failed": 0, "probed": 0}
-        # 只探测本次生成的基础文件，避免碰到上一次遗留的 colo 文件
-        for base_name in list(written_base):
-            base_path = out_dir / base_name
-            print(f"[PROBE] 开始探测 {base_name} ...")
-            w, probed, failed = probe_base_file(
-                base_path, out_dir, args.workers,
-                args.probe_timeout, args.probe_retries,
-            )
-            written_colo.update(w)
-            probe_stats["probed"] += probed
-            probe_stats["failed"] += failed
-            if not w:
-                print(f"[WARN] {base_name} 没有探测到任何 colo，未生成 colo 文件", file=sys.stderr)
+        # 只处理本次生成的基础文件，避免碰到上一次遗留的 colo 文件
+        # 跨所有文件按 IP 去重后统一探测，每个 IP 只发起一次网络请求
+        written_colo, probe_stats = probe_and_generate(
+            list(written_base), out_dir, args.workers,
+            args.probe_timeout, args.probe_retries,
+        )
+        if not written_colo:
+            print("[WARN] 没有探测到任何 colo，未生成 colo 文件", file=sys.stderr)
 
     # 清理：保留本次生成的基础文件 + colo 文件
     # --no-probe 时跳过探测，保留已有的 colo 文件（不因调试而删除历史探测结果）
@@ -520,7 +546,9 @@ def main():
           f"colo 文件 {len(written_colo)} 份/{sum(written_colo.values())} 条；"
           f"清理 {len(removed)} 份")
     if probe_stats:
-        print(f"[DONE] colo 探测 {probe_stats['probed']} 条，失败/无结果 {probe_stats['failed']} 条")
+        print(f"[DONE] colo 探测 {probe_stats['lines']} 行 -> {probe_stats['unique_ips']} 个唯一 IP"
+              f"（去重省去 {probe_stats['dedup_skipped']} 次探测），"
+              f"失败/无结果 {probe_stats['failed']} 个 IP")
 
     write_summary(ports, countries, written_base, written_colo,
                   removed, missing, empty, probe_stats)
